@@ -1,0 +1,16 @@
+{
+  "name": "TrekHub Trekking Management",
+  "short_name": "TrekHub",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7fbf8",
+  "theme_color": "#198754",
+  "description": "Manage treks, bookings, staff, and trekking history.",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "any",
+      "type": "image/x-icon"
+    }
+  ]
+}

@@ -22,12 +22,12 @@ app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///trekking.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-me')
 app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'change-me-jwt-key')
-app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', 'smtp.gmail.com')
-app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT', 587))
-app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
-app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', '')
-app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
-app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER', 'noreply@trekking.local')
+# app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', 'smtp.gmail.com')
+# app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT', 587))
+# app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
+# app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', '')
+# app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
+# app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER', 'noreply@trekking.local')
 
 CORS(app, origins=["http://localhost:5173"])
 
@@ -61,9 +61,9 @@ celery.conf.update(
 
 
 def create_default_admin():
-    admin_email = os.environ.get('DEFAULT_ADMIN_EMAIL', 'admin@trekking.com')
-    admin_password = os.environ.get('DEFAULT_ADMIN_PASSWORD', 'admin123')
-    admin_name = os.environ.get('DEFAULT_ADMIN_NAME', 'Admin')
+    admin_email = "admin@trekking.com"
+    admin_password = "admin123"
+    admin_name = ("Admin")
 
     admin_user = User.query.filter_by(email=admin_email).first()
     if not admin_user:
@@ -152,7 +152,7 @@ def seed_data():
     db.session.add_all([booking_one, booking_two])
     db.session.commit()
 
-
+# Creating database
 with app.app_context():
     db.create_all()
     create_default_admin()
