@@ -27,8 +27,8 @@ load_dotenv()
 app = Flask(__name__)
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///trekking.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-me')
-app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'change-me-jwt-key')
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'iitmadrasbsprojecttttttttt')
+app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'iitmadrasbsprojecttttttttt')
 
 # MailHog is the local default. Override these values when using a real SMTP provider.
 app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', '127.0.0.1')
