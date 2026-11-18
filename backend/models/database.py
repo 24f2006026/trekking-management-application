@@ -1,3 +1,4 @@
+from datetime import datetime
 from flask_sqlalchemy import SQLAlchemy
 db = SQLAlchemy()
 
@@ -28,7 +29,12 @@ class Trek(db.Model):
     status = db.Column(db.String(50), nullable=False, default='Pending')
     start_date = db.Column(db.Date, nullable=False)
     end_date = db.Column(db.Date, nullable=False)
-    bookings = db.relationship('Booking', back_populates='trek', lazy=True)
+    bookings = db.relationship(
+        'Booking',
+        back_populates='trek',
+        lazy=True,
+        cascade='all, delete-orphan'
+    )
 
     def __repr__(self):
         return f'<Trek {self.name}>'
@@ -59,3 +65,22 @@ class Staff(db.Model):
 
     def __repr__(self):
         return f'<Staff {self.name}>'
+
+class BackgroundJob(db.Model):
+    """Tracks asynchronous jobs and their owner independently of Celery's result backend."""
+    __tablename__ = 'background_jobs'
+
+    task_id = db.Column(db.String(64), primary_key=True)
+    job_type = db.Column(db.String(40), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
+    status = db.Column(db.String(20), nullable=False, default='queued', index=True)
+    output_file = db.Column(db.Text, nullable=True)
+    result_json = db.Column(db.Text, nullable=True)
+    error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    completed_at = db.Column(db.DateTime, nullable=True)
+
+    user = db.relationship('User', lazy=True)
+
+    def __repr__(self):
+        return f'<BackgroundJob {self.task_id} ({self.job_type})>'

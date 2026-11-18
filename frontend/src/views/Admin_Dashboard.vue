@@ -13,6 +13,11 @@ const staffMembers = ref([])
 const bookings = ref([])
 const reports = ref({})
 const query = ref('')
+const reportJobState = ref('')
+const reminderJobState = ref('')
+const reportMonth = ref('')
+const reportBusy = ref(false)
+const reminderBusy = ref(false)
 
 const popularTrekData = computed(() => {
   const labels = (reports.value.popular_treks || []).map(item => item.name)
@@ -40,44 +45,7 @@ const monthlyTrendData = computed(() => {
   }
 })
 const activeTab = ref('overview')
-const form = ref({
-  name: '',
-  location: '',
-  difficulty: 'Easy',
-  duration: 1,
-  description: '',
-  total_slots: 10,
-  assigned_staff_id: '',
-  status: 'Pending',
-  start_date: '',
-  end_date: '',
-  email: '',
-  password: '',
-  phone_number: '',
-  role: 'staff'
-})
-const editingId = ref(null)
-const addingStaffId = ref(null)
-const resetForm = () => {
-  Object.assign(form.value, {
-    name: '',
-    location: '',
-    difficulty: 'Easy',
-    duration: 1,
-    description: '',
-    total_slots: 10,
-    assigned_staff_id: '',
-    status: 'Pending',
-    start_date: '',
-    end_date: '',
-    email: '',
-    password: '',
-    phone_number: '',
-    role: 'staff'
-  })
-  editingId.value = null
-  addingStaffId.value = null
-}
+
 const authHeaders = () => ({
   headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
 })
@@ -121,45 +89,7 @@ const search = async () => {
 
 
 
-const editTrek = (trek) => {
-  editingId.value = trek.id
-  Object.assign(form.value, {
-    name: trek.name,
-    location: trek.location,
-    difficulty: trek.difficulty,
-    duration: trek.duration,
-    description: trek.description || '',
-    total_slots: trek.total_slots,
-    assigned_staff_id: trek.assigned_staff_id || '',
-    status: trek.status,
-    start_date: trek.start_date,
-    end_date: trek.end_date
-  })
-  activeTab.value = 'treks'
-}
 
-const deleteTrek = async (id) => {
-  try {
-    await axios.delete(`http://localhost:5000/api/admin/treks/${id}`, authHeaders())
-    await loadDashboard()
-  } catch (error) {
-    alert(error.response?.data?.message || 'Failed to delete trek')
-  }
-}
-
-const addStaff = async () => {
-  try {
-    if (addingStaffId.value) {
-      await axios.put(`http://localhost:5000/api/admin/staff/${addingStaffId.value}`, form.value, authHeaders())
-    } else {
-      await axios.post('http://localhost:5000/api/admin/staff', form.value, authHeaders())
-    }
-    resetForm()
-    await loadDashboard()
-  } catch (error) {
-    alert(error.response?.data?.message || 'Failed to save staff')
-  }
-}
 
 const toggleUserBlacklist = async (user) => {
   try {
@@ -176,6 +106,71 @@ const toggleStaffBlacklist = async (staff) => {
     await loadDashboard()
   } catch (error) {
     alert(error.response?.data?.message || 'Failed to update staff status')
+  }
+}
+
+const waitForBackgroundJob = async (taskId) => {
+  for (let attempt = 0; attempt < 90; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 1000))
+    const response = await axios.get(`http://localhost:5000/api/tasks/${taskId}`, authHeaders())
+    if (response.data.state === 'SUCCESS') return response.data
+    if (response.data.state === 'FAILURE') {
+      throw new Error(response.data.error || 'Background job failed')
+    }
+  }
+  throw new Error('The job is still running. You can trigger it again later to generate a fresh report.')
+}
+
+const triggerMonthlyReport = async () => {
+  if (reportBusy.value) return
+  reportBusy.value = true
+  reportJobState.value = 'Queueing the monthly report...'
+  try {
+    const response = await axios.post('http://localhost:5000/api/admin/reports/trigger', {}, authHeaders())
+    reportJobState.value = 'Generating HTML and PDF report...'
+    const task = await waitForBackgroundJob(response.data.task_id)
+    reportMonth.value = task.result?.report_month || ''
+    reportJobState.value = `Report ready for ${reportMonth.value}. Email status: ${task.result?.email_status || 'unknown'}.`
+  } catch (error) {
+    reportJobState.value = error.response?.data?.message || error.message || 'Report generation failed'
+  } finally {
+    reportBusy.value = false
+  }
+}
+
+const triggerReminders = async () => {
+  if (reminderBusy.value) return
+  reminderBusy.value = true
+  reminderJobState.value = 'Queueing reminder job...'
+  try {
+    const response = await axios.post('http://localhost:5000/api/admin/reminders', {}, authHeaders())
+    const task = await waitForBackgroundJob(response.data.task_id)
+    reminderJobState.value = `Reminder job finished: ${task.result?.sent || 0} sent, ${task.result?.failed || 0} failed, ${task.result?.skipped || 0} already sent today, ${task.result?.treks_checked || 0} treks checked.`
+  } catch (error) {
+    reminderJobState.value = error.response?.data?.message || error.message || 'Reminder job failed'
+  } finally {
+    reminderBusy.value = false
+  }
+}
+
+const downloadMonthlyReport = async (format) => {
+  if (!reportMonth.value) return
+  const [year, month] = reportMonth.value.split('-')
+  try {
+    const response = await axios.get(
+      `http://localhost:5000/api/admin/reports/monthly/${year}/${Number(month)}/${format}`,
+      { ...authHeaders(), responseType: 'blob' }
+    )
+    const url = URL.createObjectURL(response.data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `monthly_report_${year}_${month}.${format}`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (error) {
+    alert(error.response?.data?.message || `Could not download ${format.toUpperCase()} report`)
   }
 }
 
@@ -249,9 +244,13 @@ onMounted(() => {
     </div>
 
     <div v-if="activeTab === 'treks'">
+          <RouterLink
+      to="/admin-add-trek"
+      class="btn btn-success ms-2"
+    >Add/Edit Trek</RouterLink>
       <h4>Manage Treks</h4>
       <table class="table table-striped">
-        <thead><tr><th>ID</th><th>Name</th><th>Location</th><th>Staff</th><th>Status</th><th>Actions</th></tr></thead>
+        <thead><tr><th>ID</th><th>Name</th><th>Location</th><th>Staff</th><th>Status</th></tr></thead>
         <tbody>
           <tr v-for="trek in treks" :key="trek.id">
             <td>{{ trek.id }}</td>
@@ -260,8 +259,7 @@ onMounted(() => {
             <td>{{ trek.assigned_staff || 'Unassigned' }}</td>
             <td>{{ trek.status }}</td>
             <td>
-              <button class="btn btn-sm btn-warning me-2" @click="editTrek(trek)">Edit</button>
-              <button class="btn btn-sm btn-danger" @click="deleteTrek(trek.id)">Remove</button>
+              <!-- UNUSED: trek actions were moved to the dedicated trek management view. -->
             </td>
           </tr>
         </tbody>
@@ -314,12 +312,13 @@ onMounted(() => {
     <div v-if="activeTab === 'bookings'">
       <h4>Booking Records</h4>
       <table class="table table-striped">
-        <thead><tr><th>ID</th><th>Trek</th><th>User</th><th>Status</th></tr></thead>
+        <thead><tr><th>ID</th><th>Trek</th><th>User</th><th>Dates</th><th>Status</th></tr></thead>
         <tbody>
           <tr v-for="booking in bookings" :key="booking.id">
             <td>{{ booking.id }}</td>
             <td>{{ booking.trek_name }}</td>
             <td>{{ booking.user_name }}</td>
+            <td>{{ booking.trek_start_date }} to {{ booking.trek_end_date }}</td>
             <td>{{ booking.status }}</td>
           </tr>
         </tbody>
@@ -328,6 +327,24 @@ onMounted(() => {
 
     <div v-if="activeTab === 'reports'">
       <h4>Statistics & Reports</h4>
+      <div class="card p-3 mb-3">
+        <h5 class="mb-2">Background jobs</h5>
+        <div class="d-flex flex-wrap gap-2">
+          <button class="btn btn-primary" :disabled="reportBusy" @click="triggerMonthlyReport">
+            {{ reportBusy ? 'Generating report...' : 'Generate previous month report' }}
+          </button>
+          <button class="btn btn-outline-primary" :disabled="reminderBusy" @click="triggerReminders">
+            {{ reminderBusy ? 'Sending reminders...' : 'Run trek reminders now' }}
+          </button>
+        </div>
+        <p v-if="reportJobState" class="small text-muted mt-2 mb-1">{{ reportJobState }}</p>
+        <div v-if="reportMonth" class="d-flex flex-wrap gap-2 mb-2">
+          <button class="btn btn-sm btn-outline-success" @click="downloadMonthlyReport('html')">Download HTML report</button>
+          <button class="btn btn-sm btn-outline-danger" @click="downloadMonthlyReport('pdf')">Download PDF report</button>
+        </div>
+        <p v-if="reminderJobState" class="small text-muted mb-0">{{ reminderJobState }}</p>
+        <small class="text-muted mt-2">Automatic reminders run daily at 9:00 AM and the monthly report runs on the first day of each month at 9:15 AM (Asia/Kolkata).</small>
+      </div>
       <div class="row g-3 mb-4">
         <div class="col-md-6">
           <div class="card p-3 h-100">
@@ -346,6 +363,19 @@ onMounted(() => {
       <p>Active: {{ reports.status_summary?.active || 0 }}</p>
       <p>Completed: {{ reports.status_summary?.completed || 0 }}</p>
       <p>Booking Status - Booked: {{ reports.booking_status?.booked || 0 }}, Cancelled: {{ reports.booking_status?.cancelled || 0 }}, Completed: {{ reports.booking_status?.completed || 0 }}</p>
+      <h5 class="mt-3">Upcoming booked treks</h5>
+      <p v-if="!reports.upcoming_bookings?.length" class="text-muted">No future bookings recorded.</p>
+      <table v-else class="table table-striped">
+        <thead><tr><th>Trek</th><th>Start date</th><th>User</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr v-for="booking in reports.upcoming_bookings" :key="booking.id">
+            <td>{{ booking.trek_name }}</td>
+            <td>{{ booking.start_date }}</td>
+            <td>{{ booking.user_name }}</td>
+            <td>{{ booking.status }}</td>
+          </tr>
+        </tbody>
+      </table>
       <ul>
         <li v-for="staff in reports.staff_load || []" :key="staff.id">{{ staff.name }} - {{ staff.assigned_treks }} assigned treks</li>
       </ul>

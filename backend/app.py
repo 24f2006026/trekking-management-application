@@ -1,69 +1,87 @@
 from functools import wraps
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import csv
-import os
+import html
 import json
+import os
+import uuid
 
 import requests
 from celery import Celery
 from celery.schedules import crontab
+from dotenv import load_dotenv
 from flask import Flask, request, jsonify, send_file
 from redis import Redis
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, get_jwt_identity, jwt_required
 from flask_mail import Mail, Message
 from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from models.database import db, Trek, Booking, Staff, User
+from models.database import db, Trek, Booking, Staff, User, BackgroundJob
+
+load_dotenv()
 
 app = Flask(__name__)
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///trekking.db'
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///trekking.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-me')
 app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'change-me-jwt-key')
-# app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', 'smtp.gmail.com')
-# app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT', 587))
-# app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
-# app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', '')
-# app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
-# app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER', 'noreply@trekking.local')
 
-CORS(app, origins=["http://localhost:5173"])
+# MailHog is the local default. Override these values when using a real SMTP provider.
+app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', '127.0.0.1')
+app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT', 1025))
+app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'false').lower() == 'true'
+app.config['MAIL_USE_SSL'] = os.environ.get('MAIL_USE_SSL', 'false').lower() == 'true'
+app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME') or None
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD') or None
+app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER', 'noreply@trekking.local')
+app.config['MAIL_SUPPRESS_SEND'] = os.environ.get('MAIL_SUPPRESS_SEND', 'false').lower() == 'true'
+
+CORS(app, origins=os.environ.get('CORS_ORIGINS', 'http://localhost:5173').split(','))
 
 db.init_app(app)
 jwt = JWTManager(app)
 mail = Mail(app)
 
-redis_client = Redis.from_url(os.environ.get('REDIS_URL', 'redis://localhost:6379/0'), decode_responses=True)
+REDIS_URL = os.environ.get('REDIS_URL', 'redis://127.0.0.1:6379/0')
+redis_client = Redis.from_url(REDIS_URL, decode_responses=True)
 
 celery = Celery(
-    __name__,
-    broker=os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0'),
-    backend=os.environ.get('CELERY_RESULT_BACKEND', 'redis://localhost:6379/0')
+    'trekking_management',
+    broker=os.environ.get('CELERY_BROKER_URL', REDIS_URL),
+    backend=os.environ.get('CELERY_RESULT_BACKEND', REDIS_URL),
 )
 celery.conf.update(
     task_serializer='json',
     accept_content=['json'],
     result_serializer='json',
-    timezone='UTC',
+    timezone=os.environ.get('APP_TIMEZONE', 'Asia/Kolkata'),
+    enable_utc=True,
+    task_track_started=True,
+    task_acks_late=True,
+    worker_prefetch_multiplier=1,
+    broker_connection_retry_on_startup=True,
+    result_expires=60 * 60 * 24 * 7,
     beat_schedule={
         'daily-upcoming-trek-reminders': {
             'task': 'app.send_upcoming_trek_reminders',
-            'schedule': timedelta(hours=24),
+            'schedule': crontab(minute=0, hour=9),
         },
         'monthly-admin-report': {
             'task': 'app.generate_monthly_admin_report',
-            'schedule': crontab(minute=0, hour=0, day_of_month=1),
+            'schedule': crontab(minute=15, hour=9, day_of_month=1),
         },
     },
 )
 
 
 def create_default_admin():
-    admin_email = "admin@trekking.com"
-    admin_password = "admin123"
-    admin_name = ("Admin")
+    admin_email = os.environ.get('DEFAULT_ADMIN_EMAIL', 'admin@trekking.com')
+    admin_password = os.environ.get('DEFAULT_ADMIN_PASSWORD', 'admin123')
+    admin_name = os.environ.get('DEFAULT_ADMIN_NAME', 'Admin')
 
     admin_user = User.query.filter_by(email=admin_email).first()
     if not admin_user:
@@ -152,7 +170,7 @@ def seed_data():
     db.session.add_all([booking_one, booking_two])
     db.session.commit()
 
-# Creating database
+
 with app.app_context():
     db.create_all()
     create_default_admin()
@@ -192,38 +210,6 @@ def invalidate_cache(*keys):
         pass
 
 
-def send_notification(recipient, subject, body, channel=None):
-    channel = (channel or os.environ.get('DEFAULT_NOTIFICATION_CHANNEL', 'email')).lower()
-    if not recipient:
-        return None
-
-    if channel == 'email' and app.config.get('MAIL_USERNAME'):
-        try:
-            msg = Message(subject=subject, sender=app.config['MAIL_DEFAULT_SENDER'], recipients=[recipient])
-            msg.body = body
-            mail.send(msg)
-            return {'channel': 'email', 'status': 'sent'}
-        except Exception:
-            return {'channel': 'email', 'status': 'failed'}
-
-    if channel in {'gchat', 'slack', 'webhook'}:
-        webhook_url = os.environ.get('NOTIFICATION_WEBHOOK_URL') or os.environ.get('GCHAT_WEBHOOK_URL')
-        if webhook_url:
-            try:
-                requests.post(webhook_url, json={'text': body}, timeout=10)
-                return {'channel': channel, 'status': 'sent'}
-            except Exception:
-                return {'channel': channel, 'status': 'failed'}
-
-    if channel == 'sms' and os.environ.get('SMS_WEBHOOK_URL'):
-        try:
-            requests.post(os.environ['SMS_WEBHOOK_URL'], json={'to': recipient, 'message': body}, timeout=10)
-            return {'channel': 'sms', 'status': 'sent'}
-        except Exception:
-            return {'channel': 'sms', 'status': 'failed'}
-
-    return {'channel': channel, 'status': 'skipped'}
-
 
 def role_required(*allowed_roles):
     def wrapper(fn):
@@ -231,7 +217,7 @@ def role_required(*allowed_roles):
         @jwt_required()
         def decorated(*args, **kwargs):
             user = get_current_user()
-            if not user or user.role not in allowed_roles:
+            if not user or user.blacklist or user.role not in allowed_roles:
                 return jsonify({"message": "Forbidden"}), 403
             return fn(user, *args, **kwargs)
         return decorated
@@ -246,163 +232,458 @@ def get_dashboard_route(role):
     }.get(role, "login")
 
 
-@celery.task(name='app.send_upcoming_trek_reminders')
-def send_upcoming_trek_reminders():
-    with app.app_context():
-        today = datetime.utcnow().date()
-        upcoming_treks = Trek.query.filter(
-            Trek.start_date >= today,
-            Trek.start_date <= today + timedelta(days=3),
-            Trek.status.in_(['Open', 'Approved'])
-        ).all()
-
-        sent = 0
-        for trek in upcoming_treks:
-            bookings = Booking.query.filter_by(trek_id=trek.id).filter(Booking.status != 'Cancelled').all()
-            for booking in bookings:
-                user = User.query.get(booking.user_id)
-                if not user:
-                    continue
-                subject = f'Reminder: {trek.name} starts soon'
-                body = f'Trek {trek.name} at {trek.location} starts on {trek.start_date}. Please be ready.'
-                result = send_notification(user.email, subject, body)
-                if result and result.get('status') == 'sent':
-                    sent += 1
-        return {'sent': sent, 'treks': len(upcoming_treks)}
+def _local_now():
+    return datetime.now(ZoneInfo(os.environ.get('APP_TIMEZONE', 'Asia/Kolkata')))
 
 
-@celery.task(name='app.generate_monthly_admin_report')
-def generate_monthly_admin_report():
-    with app.app_context():
-        today = datetime.utcnow().date()
-        current_month_start = today.replace(day=1)
-        previous_month_end = current_month_start - timedelta(days=1)
-        month_start = previous_month_end.replace(day=1)
-        treks = Trek.query.filter(
-            Trek.start_date >= month_start,
-            Trek.start_date <= previous_month_end
-        ).all()
-        bookings = Booking.query.filter(
-            Booking.booking_date >= datetime.combine(month_start, datetime.min.time()),
-            Booking.booking_date < datetime.combine(current_month_start, datetime.min.time())
-        ).all()
+def _ensure_background_job(task_id, job_type, user_id=None):
+    job = BackgroundJob.query.filter_by(task_id=task_id).first()
+    if not job:
+        job = BackgroundJob(
+            task_id=task_id,
+            job_type=job_type,
+            user_id=user_id,
+            status='queued',
+        )
+        db.session.add(job)
+        db.session.commit()
+    return job
 
-        completed_bookings = [booking for booking in bookings if booking.status == 'Completed']
-        popular_treks = []
-        for trek in treks:
-            count = Booking.query.filter_by(trek_id=trek.id).filter(Booking.status != 'Cancelled').count()
-            popular_treks.append((trek.name, count))
-        popular_treks.sort(key=lambda item: item[1], reverse=True)
 
-        report_dir = os.path.join(os.path.dirname(__file__), 'reports')
-        os.makedirs(report_dir, exist_ok=True)
-        html_path = os.path.join(report_dir, f'monthly_report_{today.strftime("%Y_%m")}.html')
-        html = f"""<!doctype html>
-        <html><body>
-        <h1>Monthly Trekking Activity Report</h1>
-        <p>Period: {month_start} to {today}</p>
-        <ul>
-          <li>Number of treks conducted: {len(treks)}</li>
-          <li>Number of participants: {len(completed_bookings)}</li>
-          <li>Popular treks: {', '.join([name for name, _ in popular_treks[:3]]) or 'None'}</li>
-        </ul>
-        </body></html>"""
-        with open(html_path, 'w', encoding='utf-8') as report_file:
-            report_file.write(html)
+def _update_background_job(task_id, status, output_file=None, result=None, error=None):
+    job = BackgroundJob.query.filter_by(task_id=task_id).first()
+    if not job:
+        return
+    job.status = status
+    if output_file is not None:
+        job.output_file = output_file
+    if result is not None:
+        job.result_json = json.dumps(result, default=str)
+    if error is not None:
+        job.error = str(error)[:2000]
+    if status in {'completed', 'failed'}:
+        job.completed_at = datetime.utcnow()
+    db.session.commit()
 
-        pdf_path = None
+
+def send_notification(recipient, subject, body, channel=None):
+    """Send through the configured channel. MailHog works without SMTP credentials."""
+    channel = (channel or os.environ.get('DEFAULT_NOTIFICATION_CHANNEL', 'email')).lower()
+    if channel == 'email':
+        if not recipient:
+            return {'channel': channel, 'status': 'skipped', 'reason': 'No email address'}
         try:
-            from reportlab.lib.pagesizes import letter
-            from reportlab.pdfgen import canvas
+            message = Message(
+                subject=subject,
+                sender=app.config['MAIL_DEFAULT_SENDER'],
+                recipients=[recipient],
+                body=body,
+            )
+            mail.send(message)
+            return {'channel': channel, 'status': 'sent'}
+        except Exception as exc:
+            app.logger.exception('Email notification failed')
+            return {'channel': channel, 'status': 'failed', 'reason': str(exc)}
 
-            pdf_path = os.path.join(report_dir, f'monthly_report_{today.strftime("%Y_%m")}.pdf')
-            pdf = canvas.Canvas(pdf_path, pagesize=letter)
-            pdf.setFont('Helvetica-Bold', 14)
-            pdf.drawString(50, 780, 'Monthly Trekking Activity Report')
-            pdf.setFont('Helvetica', 11)
-            pdf.drawString(50, 760, f'Number of treks conducted: {len(treks)}')
-            pdf.drawString(50, 744, f'Number of participants: {len(completed_bookings)}')
-            pdf.drawString(50, 728, f'Popular treks: {", ".join([name for name, _ in popular_treks[:3]]) or "None"}')
-            pdf.save()
-        except Exception:
-            pdf_path = None
+    if channel in {'gchat', 'slack', 'webhook'}:
+        webhook_url = (
+            os.environ.get('GCHAT_WEBHOOK_URL') if channel == 'gchat'
+            else os.environ.get('NOTIFICATION_WEBHOOK_URL') or os.environ.get('GCHAT_WEBHOOK_URL')
+        )
+        if not webhook_url:
+            return {'channel': channel, 'status': 'skipped', 'reason': 'Webhook URL is not configured'}
+        try:
+            response = requests.post(webhook_url, json={'text': body}, timeout=10)
+            response.raise_for_status()
+            return {'channel': channel, 'status': 'sent'}
+        except Exception as exc:
+            app.logger.exception('Webhook notification failed')
+            return {'channel': channel, 'status': 'failed', 'reason': str(exc)}
 
-        email_status = 'skipped'
-        admin = User.query.filter_by(role='admin').first()
-        if admin and app.config.get('MAIL_USERNAME'):
-            try:
-                message = Message(
-                    subject=f'Monthly Trekking Activity Report - {month_start.strftime("%Y-%m")}',
-                    sender=app.config['MAIL_DEFAULT_SENDER'],
-                    recipients=[admin.email]
-                )
-                message.html = html
-                message.attach(
-                    os.path.basename(html_path),
-                    'text/html',
-                    html.encode('utf-8')
-                )
-                if pdf_path:
-                    with open(pdf_path, 'rb') as report_pdf:
-                        message.attach(
-                            os.path.basename(pdf_path),
-                            'application/pdf',
-                            report_pdf.read()
-                        )
-                mail.send(message)
-                email_status = 'sent'
-            except Exception:
-                email_status = 'failed'
+    if channel == 'sms':
+        sms_url = os.environ.get('SMS_WEBHOOK_URL')
+        if not sms_url or not recipient:
+            return {'channel': channel, 'status': 'skipped', 'reason': 'SMS endpoint or recipient is missing'}
+        try:
+            response = requests.post(sms_url, json={'to': recipient, 'message': body}, timeout=10)
+            response.raise_for_status()
+            return {'channel': channel, 'status': 'sent'}
+        except Exception as exc:
+            app.logger.exception('SMS notification failed')
+            return {'channel': channel, 'status': 'failed', 'reason': str(exc)}
 
-        return {
-            'html_path': html_path,
-            'pdf_path': pdf_path,
-            'participants': len(completed_bookings),
-            'email_status': email_status,
-            'report_month': month_start.strftime('%Y-%m'),
-        }
+    return {'channel': channel, 'status': 'skipped', 'reason': 'Unsupported notification channel'}
 
 
-@celery.task(name='app.export_user_trek_history')
-def export_user_trek_history(user_id):
+@celery.task(bind=True, name='app.send_upcoming_trek_reminders')
+def send_upcoming_trek_reminders(self):
+    """Send one reminder per active booking for a trek starting in the next 3 days."""
     with app.app_context():
-        user = User.query.get(user_id)
-        if not user:
-            return {'status': 'failed', 'message': 'User not found'}
+        task_id = self.request.id or str(uuid.uuid4())
+        _ensure_background_job(task_id, 'trek_reminder')
+        _update_background_job(task_id, 'running')
+        try:
+            today = _local_now().date()
+            upcoming_treks = Trek.query.filter(
+                Trek.start_date >= today,
+                Trek.start_date <= today + timedelta(days=3),
+                Trek.status.in_(['Open', 'Approved']),
+            ).order_by(Trek.start_date.asc()).all()
 
-        bookings = Booking.query.filter_by(user_id=user.id).order_by(Booking.id.desc()).all()
-        export_dir = os.path.join(os.path.dirname(__file__), 'exports')
-        os.makedirs(export_dir, exist_ok=True)
-        csv_path = os.path.join(export_dir, f'user_{user.id}_history.csv')
-        with open(csv_path, 'w', newline='', encoding='utf-8') as handle:
-            writer = csv.writer(handle)
-            writer.writerow([
-                'user_id',
-                'trek_name',
-                'location',
-                'booking_status',
-                'start_date',
-                'end_date',
-                'booking_date',
-                'completion_date',
-                'completion_details',
-            ])
-            for booking in bookings:
-                trek = Trek.query.get(booking.trek_id)
+            sent = 0
+            skipped = 0
+            failed = 0
+            channel = os.environ.get('DEFAULT_NOTIFICATION_CHANNEL', 'email').lower()
+            for trek in upcoming_treks:
+                bookings = Booking.query.filter_by(trek_id=trek.id, status='Booked').all()
+                for booking in bookings:
+                    user = User.query.get(booking.user_id)
+                    if not user:
+                        continue
+                    dedupe_key = f'trek-reminder:{today.isoformat()}:{trek.id}:{booking.id}'
+                    claimed_reminder = False
+                    try:
+                        # Claim the reminder atomically so overlapping workers do not email twice.
+                        claimed_reminder = bool(redis_client.set(
+                            dedupe_key, 'sending', ex=60 * 60 * 48, nx=True
+                        ))
+                        if not claimed_reminder:
+                            skipped += 1
+                            continue
+                    except Exception:
+                        # If the optional claim is unavailable, still attempt notification.
+                        claimed_reminder = False
+
+                    recipient = user.phone_number if channel == 'sms' else user.email
+                    subject = f'Reminder: {trek.name} starts soon'
+                    days_until = (trek.start_date - today).days
+                    day_text = 'today' if days_until == 0 else f'in {days_until} day(s)'
+                    body = (
+                        f'Hello {user.name},\n\nYour trek "{trek.name}" at {trek.location} '
+                        f'starts {day_text} ({trek.start_date:%d %b %Y}). '
+                        'Please review your booking and prepare for the trek.\n\nTrekking Management'
+                    )
+                    result = send_notification(recipient, subject, body, channel=channel)
+                    if result and result.get('status') == 'sent':
+                        sent += 1
+                        if claimed_reminder:
+                            try:
+                                redis_client.set(dedupe_key, 'sent', ex=60 * 60 * 48)
+                            except Exception:
+                                pass
+                    else:
+                        failed += 1
+                        if claimed_reminder:
+                            # Allow another run to retry a failed notification on the same day.
+                            try:
+                                redis_client.delete(dedupe_key)
+                            except Exception:
+                                pass
+
+            summary = {
+                'sent': sent,
+                'skipped': skipped,
+                'failed': failed,
+                'treks_checked': len(upcoming_treks),
+                'date': today.isoformat(),
+            }
+            _update_background_job(task_id, 'completed', result=summary)
+            return summary
+        except Exception as exc:
+            db.session.rollback()
+            _update_background_job(task_id, 'failed', error=exc)
+            raise
+
+
+def _previous_month_range(today):
+    first_of_current_month = today.replace(day=1)
+    last_of_previous_month = first_of_current_month - timedelta(days=1)
+    first_of_previous_month = last_of_previous_month.replace(day=1)
+    return first_of_previous_month, last_of_previous_month
+
+
+def _write_monthly_report_pdf(pdf_path, month_start, month_end, metrics):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+    styles = getSampleStyleSheet()
+    document = SimpleDocTemplate(
+        pdf_path,
+        pagesize=letter,
+        rightMargin=0.65 * inch,
+        leftMargin=0.65 * inch,
+        topMargin=0.65 * inch,
+        bottomMargin=0.65 * inch,
+    )
+    elements = [
+        Paragraph('Monthly Trekking Activity Report', styles['Title']),
+        Paragraph(f'Report period: {month_start:%d %b %Y} – {month_end:%d %b %Y}', styles['Normal']),
+        Spacer(1, 18),
+    ]
+    kpi_table = Table([
+        ['Treks conducted', 'Participants'],
+        [str(metrics['treks_conducted']), str(metrics['participants'])],
+    ], colWidths=[3.1 * inch, 3.1 * inch])
+    kpi_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e8eef5')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.HexColor('#26364a')),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTNAME', (0, 1), (-1, 1), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 1), (-1, 1), 18),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
+        ('TOPPADDING', (0, 0), (-1, -1), 12),
+        ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor('#ccd5df')),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#ccd5df')),
+    ]))
+    elements.extend([kpi_table, Spacer(1, 22), Paragraph('Most popular treks', styles['Heading2'])])
+    popular_rows = [['Trek', 'Participants']]
+    popular_rows.extend([
+        [Paragraph(html.escape(item['name']), styles['BodyText']), str(item['participants'])]
+        for item in metrics['popular_treks']
+    ] or [['No trek bookings recorded for this period', '0']])
+    popular_table = Table(popular_rows, colWidths=[5.3 * inch, 0.9 * inch], repeatRows=1)
+    popular_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e8eef5')),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('ALIGN', (1, 1), (1, -1), 'CENTER'),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#ccd5df')),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 8),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+        ('TOPPADDING', (0, 0), (-1, -1), 7),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 7),
+    ]))
+    elements.append(popular_table)
+    elements.extend([Spacer(1, 22), Paragraph('Upcoming booked treks', styles['Heading2'])])
+    upcoming_rows = [['Trek', 'Start date', 'User', 'Status']]
+    upcoming_rows.extend([
+        [
+            Paragraph(html.escape(item['trek_name']), styles['BodyText']),
+            item['start_date'],
+            Paragraph(html.escape(item['user_name']), styles['BodyText']),
+            item['status'],
+        ]
+        for item in metrics['upcoming_bookings']
+    ] or [['No future bookings recorded', '', '', '']])
+    upcoming_table = Table(upcoming_rows, colWidths=[2.5 * inch, 1.2 * inch, 1.7 * inch, 0.9 * inch], repeatRows=1)
+    upcoming_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e8eef5')),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#ccd5df')),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 6),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+    ]))
+    elements.append(upcoming_table)
+    document.build(elements)
+
+
+@celery.task(bind=True, name='app.generate_monthly_admin_report')
+def generate_monthly_admin_report(self):
+    """Generate the previous month's HTML/PDF activity report and email it to admins."""
+    with app.app_context():
+        task_id = self.request.id or str(uuid.uuid4())
+        _ensure_background_job(task_id, 'monthly_admin_report')
+        _update_background_job(task_id, 'running')
+        try:
+            today = _local_now().date()
+            month_start, month_end = _previous_month_range(today)
+
+            # A trek is considered conducted when its status is Completed and its
+            # end date falls inside the reporting month.
+            conducted_treks = Trek.query.filter(
+                Trek.status.ilike('completed'),
+                Trek.end_date >= month_start,
+                Trek.end_date <= month_end,
+            ).order_by(Trek.end_date.asc()).all()
+            conducted_ids = [trek.id for trek in conducted_treks]
+            completed_bookings = Booking.query.filter(
+                Booking.trek_id.in_(conducted_ids),
+                Booking.status.ilike('completed'),
+            ).all() if conducted_ids else []
+            participant_count = len(completed_bookings)
+
+            # Popularity is based on non-cancelled participants for treks whose
+            # dates overlap the report period.
+            treks_in_period = Trek.query.filter(
+                Trek.start_date <= month_end,
+                Trek.end_date >= month_start,
+            ).all()
+            popularity = []
+            for trek in treks_in_period:
+                participant_count_for_trek = Booking.query.filter(
+                    Booking.trek_id == trek.id,
+                    Booking.status.in_(['Booked', 'Completed']),
+                ).count()
+                popularity.append({'name': trek.name, 'participants': participant_count_for_trek})
+            popularity.sort(key=lambda item: item['participants'], reverse=True)
+            upcoming_bookings = Booking.query.join(Trek).filter(
+                Booking.status.ilike('booked'),
+                Trek.start_date >= today,
+            ).order_by(Trek.start_date.asc(), Booking.id.asc()).all()
+            upcoming_booking_rows = [
+                {
+                    'trek_name': booking.trek.name if booking.trek else '',
+                    'start_date': booking.trek.start_date.isoformat() if booking.trek and booking.trek.start_date else '',
+                    'user_name': booking.user.name if booking.user else '',
+                    'status': booking.status,
+                }
+                for booking in upcoming_bookings
+            ]
+
+            metrics = {
+                'treks_conducted': len(conducted_treks),
+                'participants': participant_count,
+                'popular_treks': popularity[:5],
+                'upcoming_bookings': upcoming_booking_rows,
+            }
+            report_dir = os.path.join(os.path.dirname(__file__), 'reports')
+            os.makedirs(report_dir, exist_ok=True)
+            month_key = month_start.strftime('%Y_%m')
+            html_path = os.path.join(report_dir, f'monthly_report_{month_key}.html')
+            pdf_path = os.path.join(report_dir, f'monthly_report_{month_key}.pdf')
+
+            popular_html = ''.join(
+                f'<tr><td>{html.escape(item["name"])}</td><td>{item["participants"]}</td></tr>'
+                for item in metrics['popular_treks']
+            ) or '<tr><td colspan="2">No trek bookings recorded for this period</td></tr>'
+            upcoming_html = ''.join(
+                f'<tr><td>{html.escape(item["trek_name"])}</td><td>{item["start_date"]}</td>'
+                f'<td>{html.escape(item["user_name"])}</td><td>{html.escape(item["status"])}</td></tr>'
+                for item in metrics['upcoming_bookings']
+            ) or '<tr><td colspan="4">No future bookings recorded</td></tr>'
+            html_report = f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Monthly Trekking Activity Report</title>
+<style>body{{font-family:Arial,sans-serif;color:#26364a;margin:40px}}.kpis{{display:flex;gap:16px;margin:24px 0}}.kpi{{border:1px solid #d9e1ea;padding:18px;min-width:190px;border-radius:8px}}.value{{font-size:30px;font-weight:bold}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #d9e1ea;padding:10px;text-align:left}}th{{background:#eef2f7}}</style>
+</head><body><h1>Monthly Trekking Activity Report</h1>
+<p>Reporting period: {month_start:%d %b %Y} to {month_end:%d %b %Y}</p>
+<div class="kpis"><div class="kpi">Treks conducted<div class="value">{metrics['treks_conducted']}</div></div>
+<div class="kpi">Participants<div class="value">{metrics['participants']}</div></div></div>
+<h2>Popular treks</h2><table><thead><tr><th>Trek</th><th>Participants</th></tr></thead><tbody>{popular_html}</tbody></table>
+<h2>Upcoming booked treks</h2><table><thead><tr><th>Trek</th><th>Start date</th><th>User</th><th>Status</th></tr></thead><tbody>{upcoming_html}</tbody></table>
+</body></html>'''
+            with open(html_path, 'w', encoding='utf-8') as report_file:
+                report_file.write(html_report)
+            _write_monthly_report_pdf(pdf_path, month_start, month_end, metrics)
+
+            email_status = 'skipped'
+            admins = User.query.filter_by(role='admin').all()
+            admin_emails = [admin.email for admin in admins if admin.email]
+            if admin_emails:
+                try:
+                    message = Message(
+                        subject=f'Monthly Trekking Activity Report - {month_start:%Y-%m}',
+                        sender=app.config['MAIL_DEFAULT_SENDER'],
+                        recipients=admin_emails,
+                        body=(
+                            f'The trekking activity report for {month_start:%B %Y} is ready. '
+                            f'Treks conducted: {metrics["treks_conducted"]}; '
+                            f'participants: {metrics["participants"]}. '
+                            'The PDF report is attached. Sign in to the admin dashboard to view the HTML report.'
+                        ),
+                    )
+                    message.attach(os.path.basename(html_path), 'text/html', html_report.encode('utf-8'))
+                    with open(pdf_path, 'rb') as report_pdf:
+                        message.attach(os.path.basename(pdf_path), 'application/pdf', report_pdf.read())
+                    mail.send(message)
+                    email_status = 'sent'
+                except Exception:
+                    app.logger.exception('Monthly report email failed')
+                    email_status = 'failed'
+
+            result = {
+                'report_month': month_start.strftime('%Y-%m'),
+                **metrics,
+                'email_status': email_status,
+            }
+            _update_background_job(task_id, 'completed', output_file=pdf_path, result=result)
+            return result
+        except Exception as exc:
+            db.session.rollback()
+            _update_background_job(task_id, 'failed', error=exc)
+            raise
+
+
+def _safe_csv_value(value):
+    """Reduce spreadsheet formula-injection risk for untrusted text fields."""
+    if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+        return "'" + value
+    return value
+
+
+@celery.task(bind=True, name='app.export_user_trek_history')
+def export_user_trek_history(self, user_id):
+    """Build a user's CSV history and email a completion notice."""
+    with app.app_context():
+        task_id = self.request.id or str(uuid.uuid4())
+        _ensure_background_job(task_id, 'trek_history_export', user_id=user_id)
+        _update_background_job(task_id, 'running')
+        try:
+            user = User.query.get(user_id)
+            if not user:
+                raise ValueError('User not found')
+
+            bookings = Booking.query.filter_by(user_id=user.id).order_by(Booking.id.desc()).all()
+            export_dir = os.path.join(os.path.dirname(__file__), 'exports')
+            os.makedirs(export_dir, exist_ok=True)
+            csv_path = os.path.abspath(os.path.join(export_dir, f'user_{user.id}_history_{task_id}.csv'))
+            with open(csv_path, 'w', newline='', encoding='utf-8-sig') as handle:
+                writer = csv.writer(handle)
                 writer.writerow([
-                    user.id,
-                    trek.name if trek else '',
-                    trek.location if trek else '',
-                    booking.status,
-                    trek.start_date.strftime('%Y-%m-%d') if trek and trek.start_date else '',
-                    trek.end_date.strftime('%Y-%m-%d') if trek and trek.end_date else '',
-                    booking.booking_date.strftime('%Y-%m-%d %H:%M:%S') if booking.booking_date else '',
-                    booking.completion_date.strftime('%Y-%m-%d %H:%M:%S') if booking.completion_date else '',
-                    booking.completion_details or '',
+                    'booking_id', 'user_id', 'trek_name', 'location', 'booking_status',
+                    'booking_timing', 'start_date', 'end_date', 'booking_date',
+                    'completion_date', 'completion_details',
                 ])
+                for booking in bookings:
+                    trek = booking.trek
+                    is_upcoming = (
+                        booking.status.lower() == 'booked'
+                        and trek is not None
+                        and trek.start_date is not None
+                        and trek.start_date >= _local_now().date()
+                    )
+                    row = [
+                        booking.id,
+                        user.id,
+                        trek.name if trek else '',
+                        trek.location if trek else '',
+                        booking.status,
+                        'Upcoming' if is_upcoming else 'Past',
+                        trek.start_date.isoformat() if trek and trek.start_date else '',
+                        trek.end_date.isoformat() if trek and trek.end_date else '',
+                        booking.booking_date.strftime('%Y-%m-%d %H:%M:%S') if booking.booking_date else '',
+                        booking.completion_date.strftime('%Y-%m-%d %H:%M:%S') if booking.completion_date else '',
+                        booking.completion_details or '',
+                    ]
+                    writer.writerow([_safe_csv_value(value) for value in row])
 
-        send_notification(user.email, 'Your trek history export is ready', f'Your CSV export is ready at {csv_path}')
-        return {'status': 'completed', 'user_id': user.id, 'csv_path': csv_path}
+            notification = send_notification(
+                user.email,
+                'Your trek history export is ready',
+                (
+                    f'Hello {user.name},\n\nYour trekking history CSV export is ready. '
+                    'Sign in to your Trekking Management dashboard and use the Export History button '
+                    'to download it.\n\nTrekking Management'
+                ),
+                channel='email',
+            )
+            result = {
+                'user_id': user.id,
+                'exported_rows': len(bookings),
+                'email_status': notification.get('status', 'skipped') if notification else 'skipped',
+            }
+            _update_background_job(task_id, 'completed', output_file=csv_path, result=result)
+            return result
+        except Exception as exc:
+            db.session.rollback()
+            _update_background_job(task_id, 'failed', error=exc)
+            raise
 
 
 def create_staff_account(name, email, password, phone_number=None):
@@ -499,6 +780,8 @@ def serialize_booking(booking):
         "id": booking.id,
         "trek_id": booking.trek_id,
         "trek_name": trek.name if trek else None,
+        "trek_start_date": trek.start_date.strftime("%Y-%m-%d") if trek and trek.start_date else None,
+        "trek_end_date": trek.end_date.strftime("%Y-%m-%d") if trek and trek.end_date else None,
         "user_id": booking.user_id,
         "user_name": user.name if user else None,
         "booking_date": booking.booking_date.strftime("%Y-%m-%d %H:%M:%S") if booking.booking_date else None,
@@ -554,11 +837,6 @@ def create_staff(current_user):
     if not created:
         return jsonify({"message": "Staff with this email already exists"}), 400
 
-    user, staff = created
-    return jsonify({
-        "message": "Staff created successfully",
-        "staff": {"id": staff.id, "name": staff.name, "email": staff.email, "role": user.role}
-    }), 201
 
 
 @app.route("/api/profile", methods=["GET"])
@@ -1025,8 +1303,13 @@ def delete_trek(current_user, trek_id):
     if not trek:
         return jsonify({"message": "Trek not found"}), 404
 
-    db.session.delete(trek)
-    db.session.commit()
+    try:
+        Booking.query.filter_by(trek_id=trek.id).delete(synchronize_session=False)
+        db.session.delete(trek)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({"message": "Could not delete trek"}), 500
     invalidate_cache('treks:*')
     return jsonify({"message": "Trek removed successfully"})
 
@@ -1160,6 +1443,9 @@ def toggle_staff_blacklist(current_user, staff_id):
 
     data = request.get_json() or {}
     staff.blacklist = data.get("blacklist", not staff.blacklist)
+    linked_user = User.query.filter_by(email=staff.email).first()
+    if linked_user:
+        linked_user.blacklist = staff.blacklist
     db.session.commit()
     return jsonify({"message": "Staff status updated", "staff": serialize_staff(staff)})
 
@@ -1171,7 +1457,6 @@ def admin_get_bookings(current_user):
     base_query = Booking.query
 
     if query:
-        like_query = f"%{query}%"
         if query.isdigit():
             base_query = base_query.filter(or_(Booking.id == int(query), Booking.trek_id == int(query), Booking.user_id == int(query)))
 
@@ -1221,6 +1506,10 @@ def admin_reports(current_user):
             "participants": participants,
         })
     popular_treks.sort(key=lambda item: item["participants"], reverse=True)
+    upcoming_bookings = Booking.query.join(Trek).filter(
+        Booking.status.ilike("booked"),
+        Trek.start_date >= _local_now().date(),
+    ).order_by(Trek.start_date.asc(), Booking.id.asc()).all()
 
     monthly_trends = []
     for month in range(1, 13):
@@ -1251,70 +1540,160 @@ def admin_reports(current_user):
         },
         "popular_treks": popular_treks[:4],
         "monthly_trends": monthly_trends,
+        "upcoming_bookings": [
+            {
+                "id": booking.id,
+                "trek_name": booking.trek.name if booking.trek else None,
+                "start_date": booking.trek.start_date.isoformat() if booking.trek and booking.trek.start_date else None,
+                "user_name": booking.user.name if booking.user else None,
+                "status": booking.status,
+            }
+            for booking in upcoming_bookings
+        ],
     })
 
 
-@app.route("/api/admin/reminders", methods=["POST"])
-@role_required("admin")
+def enqueue_background_task(job_type, task_function, args=None, user_id=None):
+    task_id = str(uuid.uuid4())
+    job = BackgroundJob(
+        task_id=task_id,
+        job_type=job_type,
+        user_id=user_id,
+        status='queued',
+    )
+    db.session.add(job)
+    db.session.commit()
+    try:
+        task_function.apply_async(args=args or [], task_id=task_id)
+    except Exception as exc:
+        job.status = 'failed'
+        job.error = str(exc)[:2000]
+        job.completed_at = datetime.utcnow()
+        db.session.commit()
+        raise
+    return task_id
+
+
+@app.route('/api/admin/reminders', methods=['POST'])
+@role_required('admin')
 def trigger_reminders(current_user):
-    task = send_upcoming_trek_reminders.delay()
-    return jsonify({'message': 'Reminder job started', 'task_id': task.id})
+    try:
+        task_id = enqueue_background_task('trek_reminder', send_upcoming_trek_reminders)
+        return jsonify({'message': 'Reminder job queued', 'task_id': task_id}), 202
+    except Exception:
+        app.logger.exception('Could not queue reminder job')
+        return jsonify({'message': 'Could not start reminder job. Check that Redis is running.'}), 503
 
 
-@app.route("/api/admin/reports/trigger", methods=["POST"])
-@role_required("admin")
+@app.route('/api/admin/reports/trigger', methods=['POST'])
+@role_required('admin')
 def trigger_monthly_report(current_user):
-    task = generate_monthly_admin_report.delay()
-    return jsonify({'message': 'Monthly report job started', 'task_id': task.id})
+    try:
+        task_id = enqueue_background_task('monthly_admin_report', generate_monthly_admin_report)
+        return jsonify({'message': 'Monthly report job queued', 'task_id': task_id}), 202
+    except Exception:
+        app.logger.exception('Could not queue monthly report job')
+        return jsonify({'message': 'Could not start report job. Check that Redis is running.'}), 503
 
 
-@app.route("/api/user/export-history", methods=["POST"])
+@app.route('/api/user/export-history', methods=['POST'])
 @jwt_required()
 def trigger_history_export():
     user = get_current_user()
     if not user:
         return jsonify({'message': 'User not found'}), 404
+    try:
+        task_id = enqueue_background_task(
+            'trek_history_export',
+            export_user_trek_history,
+            args=[user.id],
+            user_id=user.id,
+        )
+        return jsonify({'message': 'Export job queued. You will receive an email when it is ready.', 'task_id': task_id}), 202
+    except Exception:
+        app.logger.exception('Could not queue history export')
+        return jsonify({'message': 'Could not start export. Check that Redis is running.'}), 503
 
-    task = export_user_trek_history.delay(user.id)
-    return jsonify({'message': 'Export job started', 'task_id': task.id})
 
-
-@app.route("/api/tasks/<task_id>", methods=["GET"])
+@app.route('/api/tasks/<task_id>', methods=['GET'])
 @jwt_required()
 def get_task_status(task_id):
-    from celery.result import AsyncResult
-    result = AsyncResult(task_id, app=celery)
+    user = get_current_user()
+    if not user:
+        return jsonify({'message': 'User not found'}), 404
+
+    job = BackgroundJob.query.filter_by(task_id=task_id).first()
+    if not job:
+        return jsonify({'message': 'Job not found'}), 404
+    if job.user_id is not None and job.user_id != user.id and user.role != 'admin':
+        return jsonify({'message': 'Forbidden'}), 403
+    if job.user_id is None and user.role != 'admin':
+        return jsonify({'message': 'Forbidden'}), 403
+
+    state_map = {
+        'queued': 'PENDING',
+        'running': 'STARTED',
+        'completed': 'SUCCESS',
+        'failed': 'FAILURE',
+    }
+    result = json.loads(job.result_json) if job.result_json else None
     return jsonify({
         'task_id': task_id,
-        'state': result.state,
-        'result': result.result if result.ready() else None,
+        'job_type': job.job_type,
+        'state': state_map.get(job.status, 'PENDING'),
+        'status': job.status,
+        'result': result,
+        'error': job.error if job.status == 'failed' else None,
+        'created_at': job.created_at.isoformat() if job.created_at else None,
+        'completed_at': job.completed_at.isoformat() if job.completed_at else None,
     })
 
 
-@app.route("/api/user/export-history/<task_id>/download", methods=["GET"])
+@app.route('/api/user/export-history/<task_id>/download', methods=['GET'])
 @jwt_required()
 def download_history_export(task_id):
     user = get_current_user()
     if not user:
         return jsonify({'message': 'User not found'}), 404
 
-    from celery.result import AsyncResult
-    result = AsyncResult(task_id, app=celery)
-    if not result.successful():
-        return jsonify({'message': 'Export is not ready'}), 409
+    job = BackgroundJob.query.filter_by(
+        task_id=task_id,
+        job_type='trek_history_export',
+        user_id=user.id,
+        status='completed',
+    ).first()
+    if not job:
+        return jsonify({'message': 'Export is not ready or does not belong to this account'}), 404
 
-    export_result = result.result or {}
-    if export_result.get('user_id') != user.id:
-        return jsonify({'message': 'Forbidden'}), 403
-
-    csv_path = export_result.get('csv_path')
+    csv_path = os.path.abspath(job.output_file or '')
     export_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'exports'))
-    if not csv_path or not os.path.isfile(csv_path):
+    if not job.output_file or not os.path.isfile(csv_path):
         return jsonify({'message': 'Export file not found'}), 404
-    if os.path.commonpath([export_dir, os.path.abspath(csv_path)]) != export_dir:
+    if os.path.commonpath([export_dir, csv_path]) != export_dir:
         return jsonify({'message': 'Invalid export file'}), 400
 
-    return send_file(csv_path, as_attachment=True, download_name='trek-history.csv')
+    return send_file(
+        csv_path,
+        as_attachment=True,
+        download_name='trek-history.csv',
+        mimetype='text/csv',
+    )
+
+
+@app.route('/api/admin/reports/monthly/<int:year>/<int:month>/<file_format>', methods=['GET'])
+@role_required('admin')
+def download_monthly_report(current_user, year, month, file_format):
+    if month < 1 or month > 12 or file_format not in {'html', 'pdf'}:
+        return jsonify({'message': 'Invalid report period or format'}), 400
+
+    report_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'reports'))
+    filename = f'monthly_report_{year}_{month:02d}.{file_format}'
+    report_path = os.path.abspath(os.path.join(report_dir, filename))
+    if os.path.commonpath([report_dir, report_path]) != report_dir or not os.path.isfile(report_path):
+        return jsonify({'message': 'Report not found. Generate the monthly report first.'}), 404
+
+    mimetype = 'application/pdf' if file_format == 'pdf' else 'text/html'
+    return send_file(report_path, as_attachment=True, download_name=filename, mimetype=mimetype)
 
 
 if __name__ == "__main__":

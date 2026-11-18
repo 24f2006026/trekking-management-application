@@ -6,6 +6,7 @@ const dashboard = ref({ user: {}, bookings: [], available_treks: [] })
 const filters = ref({ difficulty: '', location: '', duration: '' })
 const profileForm = ref({ name: '', email: '', phone_number: '' })
 const exportState = ref('')
+const exportBusy = ref(false)
 
 const authHeaders = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } })
 
@@ -66,22 +67,32 @@ const updateProfile = async () => {
 }
 
 const exportHistory = async () => {
+  if (exportBusy.value) return
+  exportBusy.value = true
+  exportState.value = 'Queueing your export...'
+
   try {
-    exportState.value = 'Starting export...'
     const response = await axios.post('http://localhost:5000/api/user/export-history', {}, authHeaders())
     const taskId = response.data.task_id
-    let task
+    exportState.value = 'Export queued. Waiting for the background worker...'
+    let task = null
 
-    for (let attempt = 0; attempt < 30; attempt += 1) {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
       await new Promise(resolve => setTimeout(resolve, 1000))
       const taskResponse = await axios.get(`http://localhost:5000/api/tasks/${taskId}`, authHeaders())
       task = taskResponse.data
       if (task.state === 'SUCCESS') break
-      if (task.state === 'FAILURE') throw new Error('Export job failed')
+      if (task.state === 'FAILURE') throw new Error(task.error || 'Export job failed')
+      exportState.value = task.state === 'STARTED'
+        ? 'Preparing your CSV and sending the completion email...'
+        : 'Export is queued and will start when a worker is available...'
     }
 
-    if (task?.state !== 'SUCCESS') throw new Error('Export is taking longer than expected')
+    if (task?.state !== 'SUCCESS') {
+      throw new Error('The export is still processing. Please try Export History again in a little while.')
+    }
 
+    exportState.value = 'Export ready. Downloading your CSV...'
     const fileResponse = await axios.get(
       `http://localhost:5000/api/user/export-history/${taskId}/download`,
       { ...authHeaders(), responseType: 'blob' }
@@ -90,12 +101,19 @@ const exportHistory = async () => {
     const link = document.createElement('a')
     link.href = url
     link.download = 'trek-history.csv'
+    document.body.appendChild(link)
     link.click()
-    URL.revokeObjectURL(url)
-    exportState.value = 'Export downloaded'
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+
+    const emailStatus = task.result?.email_status
+    exportState.value = emailStatus === 'sent'
+      ? 'CSV downloaded. A completion email was sent (check MailHog at localhost:8025).'
+      : 'CSV downloaded. The completion email could not be sent; check the MailHog/SMTP configuration.'
   } catch (error) {
-    exportState.value = ''
-    alert(error.response?.data?.message || error.message || 'Export failed')
+    exportState.value = error.response?.data?.message || error.message || 'Export failed'
+  } finally {
+    exportBusy.value = false
   }
 }
 
@@ -176,16 +194,17 @@ onMounted(() => {
     <div class="card p-3">
       <div class="d-flex justify-content-between align-items-center mb-2">
         <h4 class="mb-0">Your Bookings</h4>
-        <button class="btn btn-outline-primary btn-sm" @click="exportHistory">
-          Export History
+        <button class="btn btn-outline-primary btn-sm" :disabled="exportBusy" @click="exportHistory">
+          {{ exportBusy ? 'Exporting...' : 'Export History' }}
         </button>
       </div>
       <p v-if="exportState" class="small text-muted">{{ exportState }}</p>
       <table class="table table-striped">
-        <thead><tr><th>Trek</th><th>Status</th><th>Booked On</th><th>Action</th></tr></thead>
+        <thead><tr><th>Trek</th><th>Trek dates</th><th>Status</th><th>Booked On</th><th>Action</th></tr></thead>
         <tbody>
           <tr v-for="booking in dashboard.bookings" :key="booking.id">
             <td>{{ booking.trek_name }}</td>
+            <td>{{ booking.trek_start_date }} to {{ booking.trek_end_date }}</td>
             <td>{{ booking.status }}</td>
             <td>{{ booking.booking_date }}</td>
             <td>

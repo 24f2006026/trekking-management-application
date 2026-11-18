@@ -7,6 +7,7 @@ import StaffDashboard from '@/views/Staff_Dasboard.vue';
 import Userdashboard from '@/views/Userdashboard.vue';
 import AdminAddStaff from '@/views/Admin_Add_Staff.vue';
 import Admin_Add_Trek from '@/views/Admin_Add_Trek.vue';
+import about from '@/views/about.vue';
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
@@ -49,6 +50,11 @@ const router = createRouter({
       path: '/admin-add-trek',
       name: 'admin-add-trek',
       component: Admin_Add_Trek,
+    },
+    {
+      path: '/about',
+      name: 'about',
+      component: about,
     },
   ],
 });

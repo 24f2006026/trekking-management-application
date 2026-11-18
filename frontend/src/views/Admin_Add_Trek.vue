@@ -13,6 +13,7 @@ const form = ref({
   status: '',
   start_date: '',
   end_date: '',
+  // UNUSED: legacy staff-account fields are not used by trek creation.
   email: '',
   password: '',
   phone_number: '',
@@ -39,6 +40,7 @@ const resetForm = () => {
     status: '',
     start_date: '',
     end_date: '',
+    // UNUSED: legacy staff-account fields are not used by trek reset or submission.
     email: '',
     password: '',
     phone_number: '',
@@ -97,10 +99,15 @@ const submitTrek = async () => {
 
 const deleteTrek = async (trekId) => {
   try {
-    await axios.delete(`http://localhost:5000/api/admin/treks/${trekId}`, authHeaders())
+    if (!window.confirm('Delete this trek and all of its bookings?')) return
+    const response = await axios.delete(`http://localhost:5000/api/admin/treks/${trekId}`, authHeaders())
+    alert(response.data.message)
     await loadTreks()
   } catch (error) {
-    alert(error.response?.data?.message || 'Failed to delete trek')
+    console.error('Failed to delete trek:', error)
+    const status = error.response?.status
+    const message = error.response?.data?.message
+    alert(status ? `Failed to delete trek (${status}): ${message || 'Request failed'}` : 'Failed to delete trek: no response from backend')
   }
 }
 

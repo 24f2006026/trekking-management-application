@@ -1,8 +1,10 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import axios from 'axios'
+import { useRouter } from 'vue-router'
 
 const dashboard = ref({ counts: {}, treks: [] })
+const router = useRouter()
 const selectedTrekId = ref(null)
 const participants = ref([])
 const form = ref({ total_slots: 0, status: 'Open' })
@@ -33,6 +35,11 @@ const loadDashboard = async () => {
     }
   } catch (error) {
     console.error('Failed to load staff dashboard', error)
+    if (error.response?.status === 403) {
+      localStorage.removeItem('token')
+      localStorage.removeItem('role')
+      await router.replace('/login')
+    }
   }
 }
 
