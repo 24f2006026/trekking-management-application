@@ -21,8 +21,20 @@ self.addEventListener('activate', event => {
 
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return
+  const requestUrl = new URL(event.request.url)
+  if (requestUrl.origin !== self.location.origin || requestUrl.pathname.startsWith('/api/')) return
 
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request).then(response => {
+      if (response.ok) {
+        const responseToCache = response.clone()
+        caches.open(CACHE_NAME).then(cache => cache.put(event.request, responseToCache))
+      }
+      return response
+    }).catch(() => caches.match(event.request).then(response => {
+      if (response) return response
+      if (event.request.mode === 'navigate') return caches.match('/index.html')
+      return response
+    }))
   )
 })

@@ -1293,6 +1293,7 @@ def update_trek(current_user, trek_id):
         trek.end_date = datetime.strptime(data["end_date"], "%Y-%m-%d").date()
 
     db.session.commit()
+    invalidate_cache('treks:*')
     return jsonify({"message": "Trek updated successfully", "trek": serialize_trek(trek)})
 
 
